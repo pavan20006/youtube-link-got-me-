@@ -14,6 +14,7 @@ from downloader import app, history_rows, local_download_path
 app.config["MAX_CONTENT_LENGTH"] = 8192
 app.config["PUBLIC_SITE"] = True
 app.jinja_env.globals["public_site"] = True
+app.jinja_env.globals["site_name"] = "SaveDrop"
 # Railway runs one Gunicorn worker. Leave threads available for cancelling and serving files.
 processing_slots = BoundedSemaphore(2)
 storage_root = Path(tempfile.gettempdir()) / "public-downloader"

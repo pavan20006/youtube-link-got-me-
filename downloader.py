@@ -24,6 +24,7 @@ from flask import Flask, Response, abort, g, has_request_context, render_templat
 from jinja2 import DictLoader
 
 app = Flask(__name__)
+app.jinja_env.globals["site_name"] = "My Video Downloader"
 downloads = Path.home() / "Downloads"
 history_database = Path.home() / ".video-downloader" / "history.sqlite3"
 qualities = {
@@ -184,7 +185,7 @@ select:disabled { background: var(--wash); color: var(--muted); }
 }
 """,
     "wordmark.html": """
-<span class="wordmark"><span class="brand-icon" aria-hidden="true">↓</span>My Video Downloader</span>
+<span class="wordmark"><span class="brand-icon" aria-hidden="true">↓</span>{{ site_name }}</span>
 """,
     "history-entries.html": """
 {% if history %}
@@ -232,7 +233,7 @@ async function openSavedDownload(event, feedback) {
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Download history</title>
+<title>Download history | {{ site_name }}</title>
 <style>
   {% include 'app-style.css' %}
   .history-filters { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(10.5rem, 1.2fr) auto; align-items: end; gap: 0.75rem; }
@@ -321,7 +322,7 @@ page = r"""
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>My Video Downloader</title>
+<title>{{ site_name }}{% if public_site %} | Media Downloader{% endif %}</title>
 <style>
   {% include 'app-style.css' %}
   .form-options {
