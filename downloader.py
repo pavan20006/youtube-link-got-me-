@@ -154,6 +154,9 @@ select:disabled { background: var(--wash); color: var(--muted); }
   font-size: 1.4rem;
 }
 .nav-link { text-decoration: none; font-size: 0.9rem; }
+.site-nav { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.5rem; }
+.site-nav form { margin: 0; }
+.account-name { max-width: 11rem; overflow-wrap: anywhere; font-size: 0.875rem; color: var(--muted); }
 .page-shell { width: min(51rem, 100% - 2rem); margin: clamp(2.25rem, 8vw, 5rem) auto 4rem; }
 .page-heading {
   margin: 0 0 1.5rem;
@@ -187,6 +190,19 @@ select:disabled { background: var(--wash); color: var(--muted); }
     "wordmark.html": """
 <span class="wordmark"><span class="brand-icon" aria-hidden="true">↓</span>{{ site_name }}</span>
 """,
+    "account-nav.html": """
+{% if public_site %}
+  {% if g.account %}
+    <span class="account-name">{{ g.account.username }}</span>
+    <form method="post" action="{{ url_for('accounts.sign_out') }}">
+      <input type="hidden" name="csrf" value="{{ g.auth_csrf }}">
+      <button class="nav-link" type="submit">Sign out</button>
+    </form>
+  {% else %}
+    <a class="nav-link" href="{{ url_for('accounts.sign_in') }}">Sign in</a>
+  {% endif %}
+{% endif %}
+""",
     "history-entries.html": """
 {% if history %}
   <ul class="history-list">
@@ -197,7 +213,11 @@ select:disabled { background: var(--wash); color: var(--muted); }
           <p>{{ item.format }}{% if item.height %} · {{ item.height }}p{% endif %} · {{ item.size }} · {{ item.date }}</p>
         </div>
         {% if public_site %}
-        <a class="nav-link" href="{{ url_for('save_file', item_id=item.id) }}">Save file</a>
+          {% if can_save_file(item.path) %}
+          <a class="nav-link" href="{{ saved_file_url(item.id) }}">Save file</a>
+          {% else %}
+          <span class="account-name">File expired</span>
+          {% endif %}
         {% else %}
         <form action="{{ url_for('open_history_item', item_id=item.id) }}" method="post">
           <button type="submit" name="target" value="file">Open file</button>
@@ -251,7 +271,10 @@ async function openSavedDownload(event, feedback) {
 </style>
 <header class="site-header">
   {% include 'wordmark.html' %}
-  <nav><a class="nav-link" href="{{ url_for('index') }}">Back to downloader</a></nav>
+  <nav class="site-nav">
+    <a class="nav-link" href="{{ url_for('index') }}">Back to downloader</a>
+    {% include 'account-nav.html' %}
+  </nav>
 </header>
 <main class="page-shell">
   <h1 class="page-heading">Download history</h1>
@@ -403,8 +426,11 @@ page = r"""
 </style>
 <header class="site-header">
   {% include 'wordmark.html' %}
-  <nav><a class="nav-link" href="{{ url_for('download_history') }}" target="_blank" rel="noopener"
-          aria-label="Download history (opens in a new tab)">Download history</a></nav>
+  <nav class="site-nav">
+    <a class="nav-link" href="{{ url_for('download_history') }}" target="_blank" rel="noopener"
+       aria-label="Download history (opens in a new tab)">Download history</a>
+    {% include 'account-nav.html' %}
+  </nav>
 </header>
 <main class="page-shell">
 <h1 class="page-heading">Download media</h1>
@@ -438,7 +464,7 @@ page = r"""
     </div>
     <button class="primary" type="submit" name="action" value="check">{{ 'Preview post' if media_type == 'mixed' else 'Check size' }}</button>
   </div>
-  <p class="form-note">{% if public_site %}Download media you own or have permission to save. Completed files are available temporarily in this browser's download history.{% else %}Files are saved to your Downloads folder.{% endif %}</p>
+  <p class="form-note">{% if public_site %}Download media you own or have permission to save. Completed files are available temporarily in Download history.{% else %}Files are saved to your Downloads folder.{% endif %}</p>
   <div id="checked-result">
   {% if checked %}
     <div id="checked-video">
@@ -545,7 +571,7 @@ page = r"""
         <p>{{ existing.title }}</p>
         <p>{{ existing.format }}{% if existing.height %} · {{ existing.height }}p{% endif %} · {{ existing.size }}</p>
         {% if public_site %}
-        <a class="nav-link" href="{{ url_for('save_file', item_id=existing.id) }}">Save existing file</a>
+        <a class="nav-link" href="{{ saved_file_url(existing.id) }}">Save existing file</a>
         {% else %}
         <form action="{{ url_for('open_history_item', item_id=existing.id) }}" method="post">
           <button type="submit" name="target" value="file">Open existing file</button>
@@ -1085,8 +1111,24 @@ def visitor_id():
 
 def prepared_file(item_id, path):
     if visitor_id():
-        return {"file": {"url": url_for("save_file", item_id=item_id), "name": Path(path).name}}
+        return {"file": {"url": saved_file_url(item_id), "name": Path(path).name}}
     return {}
+
+
+@app.template_global()
+def saved_file_url(item_id):
+    account = g.get("account")
+    if account:
+        return url_for("save_account_file", account_id=account["id"], item_id=item_id)
+    return url_for("save_file", item_id=item_id)
+
+
+@app.template_global()
+def can_save_file(path):
+    try:
+        return local_download_path(path).is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def complete_message():
