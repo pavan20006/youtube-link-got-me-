@@ -1,93 +1,45 @@
 import re
-import subprocess
+import shutil
+import sqlite3
 import tempfile
-from contextlib import ExitStack
-from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
-from urllib.parse import parse_qs, urlsplit
+from secrets import token_urlsafe
+from threading import BoundedSemaphore, Lock
+from time import monotonic, time
 
-from flask import Flask, render_template_string, request, send_file
+from flask import abort, g, request, send_file
 
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 4096
+from downloader import app, history_rows, local_download_path
 
-SITE_NAME = "Video Downloader"
-download_slot = Lock()
-
-
-@dataclass(frozen=True)
-class VideoSource:
-    platform: str
-    video_id: str
-    url: str
-
-
-PAGE = """
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ name }}</title>
-<style>
-  body { font: 1rem/1.5 system-ui; background: #f4f7fc; color: #172641; margin: 0; padding: 3rem 1rem; }
-  main { max-width: 35rem; margin: 0 auto; padding: clamp(1.25rem, 5vw, 2.5rem); background: white; border: 1px solid #c8d3e4; border-radius: 1rem; }
-  h1 { line-height: 1.15; margin-top: 0; }
-  label { display: block; margin-top: 1.5rem; font-weight: 600; }
-  input, button { font: inherit; padding: .7rem .9rem; margin-top: .5rem; border-radius: .5rem; }
-  input { width: 100%; box-sizing: border-box; border: 1px solid #6d7c91; }
-  button { cursor: pointer; border: 1px solid transparent; background: #1647a6; color: white; font-weight: 600; }
-  :focus-visible { outline: 2px solid #1647a6; outline-offset: 3px; }
-  [role=alert] { color: #951b2e; }
-</style>
-<main>
-<h1>{{ name }}</h1>
-<p>Download a video you own or have permission to download.</p>
-<form method="post">
-  <label for="url">YouTube or Instagram video link</label>
-  <input id="url" name="url" type="url" value="{{ link }}" maxlength="2048"
-         placeholder="Paste a video or Reel link" required>
-  <button type="submit">Download MP4</button>
-</form>
-<p>YouTube up to 480p. Instagram public video posts and Reels.</p>
-{% if error %}<p role="alert">{{ error }}</p>{% endif %}
-</main>
-</html>
-"""
+app.config["MAX_CONTENT_LENGTH"] = 8192
+app.config["PUBLIC_SITE"] = True
+app.jinja_env.globals["public_site"] = True
+# Railway runs one Gunicorn worker. Leave threads available for cancelling and serving files.
+processing_slots = BoundedSemaphore(2)
+storage_root = Path(tempfile.gettempdir()) / "public-downloader"
+storage_lock = Lock()
+active_visitors = {}
+storage_lifetime = 24 * 60 * 60
+visitor_pattern = re.compile(r"[A-Za-z0-9_-]{43}")
+cookie_name = "__Host-video-downloader"
+next_cleanup = 0
 
 
-def video_source_from(url):
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return None
-    if parts.scheme != "https" or parts.username is not None:
-        return None
-    if parts.hostname in {"instagram.com", "www.instagram.com"}:
-        post = re.fullmatch(
-            r"/(?:(?!share/)[A-Za-z0-9_.]{1,30}/)?(p|reels?|tv)/([A-Za-z0-9_-]{5,28})/?",
-            parts.path,
-        )
-        if not post or (post.group(1), post.group(2)) == ("reels", "audio"):
-            return None
-        kind, shortcode = post.groups()
-        if kind == "reels":
-            kind = "reel"
-        return VideoSource("Instagram", shortcode, f"https://www.instagram.com/{kind}/{shortcode}/")
-    if parts.hostname == "youtu.be":
-        candidate = parts.path.removeprefix("/")
-    elif parts.hostname in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
-        if parts.path == "/watch":
-            candidate = parse_qs(parts.query).get("v", [""])[0]
-        elif parts.path.startswith("/shorts/"):
-            candidate = parts.path.removeprefix("/shorts/").rstrip("/")
-        else:
-            return None
-    else:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate):
-        return None
-    return VideoSource("YouTube", candidate, f"https://www.youtube.com/watch?v={candidate}")
+def expire_idle_visitors():
+    global next_cleanup
+    now = monotonic()
+    if now < next_cleanup:
+        return
+    next_cleanup = now + 60
+    cutoff = time() - storage_lifetime
+    for directory in storage_root.iterdir():
+        if directory.name in active_visitors or not visitor_pattern.fullmatch(directory.name):
+            continue
+        try:
+            if directory.is_dir() and directory.stat().st_mtime < cutoff:
+                shutil.rmtree(directory)
+        except OSError as error:
+            app.logger.warning("Could not remove expired download storage: %s", error)
 
 
 @app.get("/healthz")
@@ -95,68 +47,66 @@ def health():
     return "OK"
 
 
-@app.route("/", methods=["GET", "POST"])
-def download():
-    def page(link="", error=""):
-        return render_template_string(PAGE, name=SITE_NAME, link=link, error=error)
+@app.before_request
+def load_visitor():
+    if request.endpoint not in {"index", "download_history", "download_history_entries", "cancel_download", "save_file"}:
+        return None
+    if request.method == "POST" and request.headers.get("Sec-Fetch-Site") == "cross-site":
+        abort(403)
 
-    if request.method == "GET":
-        return page()
+    visitor = request.cookies.get(cookie_name, "")
+    with storage_lock:
+        storage_root.mkdir(mode=0o700, exist_ok=True)
+        expire_idle_visitors()
+        if not visitor_pattern.fullmatch(visitor) or not (storage_root / visitor).is_dir():
+            visitor = token_urlsafe(32)
+            (storage_root / visitor).mkdir(mode=0o700)
+        directory = storage_root / visitor
+        directory.touch()
+        active_visitors[visitor] = active_visitors.get(visitor, 0) + 1
+    g.visitor = visitor
+    g.download_folder = directory / "files"
+    g.history_path = directory / "history.sqlite3"
+    if request.endpoint == "index" and request.method == "POST":
+        g.processing_slot = processing_slots.acquire(blocking=False)
 
-    link = request.form.get("url", "").strip()
-    source = video_source_from(link)
-    if not source:
-        return page(link, "Paste a YouTube video link or a public Instagram video post or Reel link."), 400
-    if not download_slot.acquire(blocking=False):
-        return page(link, "A download is in progress. Try again in a little while."), 503
 
-    with ExitStack() as cleanup:
-        cleanup.callback(download_slot.release)
-        folder = cleanup.enter_context(tempfile.TemporaryDirectory())
-        output = Path(folder) / "video.mp4"
-        if source.platform == "Instagram":
-            options = ["--playlist-items", "1", "-f", "b[ext=mp4]/bv[ext=mp4]+ba[ext=m4a]", "--merge-output-format", "mp4"]
-        else:
-            options = ["-f", "b[ext=mp4][height<=480]"]
-        try:
-            subprocess.run(
-                [
-                    "yt-dlp", "--ignore-config", "--no-playlist", "--no-progress",
-                    *options, "-o", str(output), "--", source.url,
-                ],
-                check=True,
-                stderr=subprocess.PIPE,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except subprocess.CalledProcessError as error:
-            output_text = (error.stderr or "").lower()
-            if "http error 429" in output_text or "exceeded the rate-limit" in output_text:
-                return page(link, f"{source.platform} is rate-limiting requests. Try again later."), 429
-            if (
-                "sign in to confirm" in output_text
-                or "login required" in output_text
-                or "only available for registered users" in output_text
-                or "restricted video" in output_text
-            ):
-                return page(link, f"{source.platform} requires sign-in or verification for this video. Try a public video."), 403
-            return page(link, "The video could not be downloaded as an MP4. Try another video."), 502
-        except OSError:
-            return page(link, "The downloader is temporarily unavailable."), 503
-
-        content_length = output.stat().st_size if output.is_file() else 0
-        if content_length == 0:
-            return page(link, "No MP4 file was produced. Try another video."), 422
-
-        response = send_file(
-            cleanup.enter_context(output.open("rb")),
-            mimetype="video/mp4",
-            as_attachment=True,
-            download_name=f"{source.video_id}.mp4",
-            conditional=False,
-        )
-        response.content_length = content_length
-        response.headers["Cache-Control"] = "no-store"
-        response.direct_passthrough = False
-        response.call_on_close(cleanup.pop_all().close)
+@app.after_request
+def keep_storage_open_for_response(response):
+    visitor = g.get("visitor")
+    if not visitor:
         return response
+    response.set_cookie(cookie_name, visitor, max_age=storage_lifetime, secure=True, httponly=True, samesite="Lax", path="/")
+    response.cache_control.no_store = True
+    response.vary.add("Cookie")
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    slot = g.get("processing_slot", False)
+
+    def release():
+        if slot:
+            processing_slots.release()
+        with storage_lock:
+            if active_visitors[visitor] == 1:
+                del active_visitors[visitor]
+            else:
+                active_visitors[visitor] -= 1
+            (storage_root / visitor).touch(exist_ok=True)
+
+    # File and progress responses still need their directory after the request view returns.
+    response.direct_passthrough = False
+    response.call_on_close(release)
+    return response
+
+
+@app.get("/files/<int:item_id>")
+def save_file(item_id):
+    try:
+        rows = history_rows(item_id)
+        if not rows:
+            abort(404)
+        path = local_download_path(rows[0]["path"])
+        if not path.is_file():
+            abort(404)
+        return send_file(path, as_attachment=True, conditional=True, max_age=0)
+    except (OSError, sqlite3.Error, ValueError):
+        abort(404)
