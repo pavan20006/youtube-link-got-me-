@@ -39,6 +39,7 @@ processing_prefix = "DOWNLOADER_PROCESSING "
 finished_file_prefix = "DOWNLOADER_FILE "
 download_complete = "Download complete. Open your Downloads folder."
 download_failed = "Download failed. Check the PowerShell window."
+youtube_server_verification = "YouTube is asking the Railway server to verify itself. SaveDrop could not access this video."
 photo_types = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 twitter_photo_headers = {"User-Agent": "Mozilla/5.0", "Accept": "image/*"}
 history_sorts = {
@@ -202,6 +203,10 @@ select:disabled { background: var(--wash); color: var(--muted); }
     <a class="nav-link" href="{{ url_for('accounts.sign_in') }}">Sign in</a>
   {% endif %}
 {% endif %}
+""",
+    "youtube-help.html": """
+<p><a data-youtube-watch href="{{ youtube_help_url }}">Open on YouTube</a></p>
+<p>For your own uploads, open <a href="https://studio.youtube.com/">YouTube Studio</a> and choose <strong>Content → ⋮ → Download</strong>.</p>
 """,
     "history-entries.html": """
 {% if history %}
@@ -587,6 +592,9 @@ page = r"""
 {% endif %}
 </div>
 <p id="download-status" role="status">{{ message }}</p>
+<div id="youtube-help">
+  {% if youtube_help_url %}{% include 'youtube-help.html' %}{% endif %}
+</div>
 {% if saved_files %}
 <ul>
   {% for file in saved_files %}<li><a href="{{ file.url }}">Save {{ file.name }}</a></li>{% endfor %}
@@ -608,8 +616,10 @@ page = r"""
       <button class="cancel-download" type="button" hidden>Cancel download</button>
     </div>
     <ul class="saved-files" hidden></ul>
+    <div class="youtube-help"></div>
   </article>
 </template>
+<template id="youtube-help-template">{% include 'youtube-help.html' %}</template>
 <script>
   const form = document.querySelector('#download-form');
   const urlField = form.elements.url;
@@ -617,6 +627,7 @@ page = r"""
   const pasteStatus = document.querySelector('#paste-status');
   const previewButton = form.querySelector('button[value="check"]');
   const checkStatus = document.querySelector('#download-status');
+  const youtubeHelp = document.querySelector('#youtube-help');
   const checkedResult = document.querySelector('#checked-result');
   const photoDialog = document.querySelector('#photo-preview-dialog');
   const enlargedPhotoTitle = document.querySelector('#enlarged-photo-title');
@@ -748,6 +759,7 @@ page = r"""
     previewRequest?.abort();
     checkedResult.replaceChildren();
     checkStatus.textContent = '';
+    youtubeHelp.replaceChildren();
     if (['url', 'format'].includes(event.target.name)) existingResult.replaceChildren();
     if (event.target.name === 'quality') youtubeQuality = event.target.value;
     if (event.target.name === 'url' && form.elements.quality.disabled) {
@@ -761,6 +773,7 @@ page = r"""
     const controller = new AbortController();
     previewRequest = controller;
     checkedResult.replaceChildren();
+    youtubeHelp.replaceChildren();
     const mixed = data.get('format') === 'mixed';
     checkStatus.textContent = mixed ? 'Loading post…' : 'Checking size…';
     try {
@@ -777,6 +790,7 @@ page = r"""
       updatePhotoSelection();
       existingResult.replaceChildren(...page.querySelector('#existing-result').childNodes);
       checkStatus.textContent = page.querySelector('#download-status').textContent;
+      youtubeHelp.replaceChildren(...page.querySelector('#youtube-help').childNodes);
     } catch {
       if (!controller.signal.aborted) {
         checkStatus.textContent = mixed ? 'Could not preview the post. Try again.' : 'Could not check the size. Try again.';
@@ -908,6 +922,11 @@ page = r"""
           if (finished) cancel.hidden = true;
           if (!cancelling || finished) showProgress(job, update);
           if (update.history_saved) historyUpdates?.postMessage('saved');
+          if (update.youtube_url) {
+            const help = document.querySelector('#youtube-help-template').content.cloneNode(true);
+            help.querySelector('[data-youtube-watch]').href = update.youtube_url;
+            card.querySelector('.youtube-help').replaceChildren(help);
+          }
           if (update.file) {
             const link = document.createElement('a');
             link.href = update.file.url;
@@ -1431,7 +1450,8 @@ def platform_restriction(output, platform):
     )):
         return 403, "Instagram requires sign-in for this video. Try a public post or Reel."
     if platform == "YouTube" and "sign in to confirm" in output and "not a bot" in output:
-        return 403, "YouTube is asking for verification. Open the video on YouTube to check whether it plays."
+        message = youtube_server_verification if app.config.get("PUBLIC_SITE") else "YouTube is asking for verification."
+        return 403, message
     if platform == "Twitter/X" and any(reason in output for reason in (
         "login required", "only available to registered", "protected tweets", "not authorized",
         "this tweet is unavailable",
@@ -1976,7 +1996,8 @@ def download_events(command, url, download_id, cancel_url, *, job=None):
             http_status, message = restriction
             if http_status == 429:
                 pause_platform_requests(platform)
-            yield event("error", message, http_status=http_status)
+            help_link = {"youtube_url": source.url} if message == youtube_server_verification else {}
+            yield event("error", message, http_status=http_status, **help_link)
         else:
             yield event("error", failure)
     except OSError as error:
@@ -2135,6 +2156,7 @@ def index():
         quality = "720"
     message = ""
     saved_files = []
+    source = None
     checked = []
     size = ""
     preview = None
@@ -2225,5 +2247,6 @@ def index():
     return render_template_string(
         page, link=link, quality=quality, qualities=qualities, media_type=media_type,
         message=message, checked=checked, size=size, preview=preview, existing=existing,
+        youtube_help_url=source.url if source and message == youtube_server_verification else None,
         comparisons=comparisons, best_only=best_only, saved_files=saved_files,
     ), http_status
