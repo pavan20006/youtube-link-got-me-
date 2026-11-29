@@ -567,6 +567,7 @@ page = r"""
       <p class="job-details"></p>
       <button class="cancel-download" type="button" hidden>Cancel download</button>
     </div>
+    <button class="retry-download" type="button" hidden>Retry</button>
   </article>
 </template>
 <script>
@@ -791,10 +792,17 @@ page = r"""
     details.textContent = parts.join(' · ');
   }
 
-  async function startDownload(data, submitter) {
+  function addDownload(data, submitter) {
     const card = jobTemplate.content.firstElementChild.cloneNode(true);
     const title = document.querySelector('#video-title')?.textContent || data.get('url');
     card.querySelector('h3').textContent = title;
+    card.querySelector('.retry-download').addEventListener('click', () => startDownload(data, card));
+    jobList.prepend(card);
+    jobs.hidden = false;
+    startDownload(data, card, submitter);
+  }
+
+  async function startDownload(data, card, submitter) {
     const job = {
       bar: card.querySelector('progress'),
       details: card.querySelector('.job-details'),
@@ -802,9 +810,13 @@ page = r"""
       status: card.querySelector('.job-status'),
     };
     const cancel = card.querySelector('.cancel-download');
+    const retry = card.querySelector('.retry-download');
+    retry.hidden = true;
+    job.progress.hidden = false;
     let cancelUrl = null;
     let cancelling = false;
-    cancel.addEventListener('click', async () => {
+    let canRetry = false;
+    cancel.onclick = async () => {
       if (!cancelUrl || cancelling) return;
       cancelling = true;
       cancel.disabled = true;
@@ -822,10 +834,8 @@ page = r"""
           job.status.textContent = 'Could not cancel. Try again.';
         }
       }
-    });
+    };
 
-    jobList.prepend(card);
-    jobs.hidden = false;
     if (submitter) {
       submitter.disabled = true;
       submitter.setAttribute('aria-busy', 'true');
@@ -840,6 +850,7 @@ page = r"""
       if (response.status === 400) {
         const {message} = await response.json();
         showProgress(job, {state: 'error', message});
+        canRetry = true;
         return;
       }
       if (!response.ok || !response.headers.get('Content-Type')?.includes('application/x-ndjson')) {
@@ -863,7 +874,10 @@ page = r"""
             cancel.disabled = false;
           }
           finished = ['complete', 'error', 'cancelled'].includes(update.state);
-          if (finished) cancel.hidden = true;
+          if (finished) {
+            cancel.hidden = true;
+            canRetry = update.state === 'error';
+          }
           if (!cancelling || finished) showProgress(job, update);
           if (update.history_saved) historyUpdates?.postMessage('saved');
         }
@@ -872,9 +886,12 @@ page = r"""
     } catch {
       controller.abort();
       showProgress(job, {state: 'error', message: 'Download interrupted. Check the PowerShell window.'});
+      canRetry = !cancelling;
     } finally {
       cancelUrl = null;
       cancel.hidden = true;
+      cancel.onclick = null;
+      retry.hidden = !canRetry;
       if (submitter) {
         submitter.disabled = false;
         submitter.removeAttribute('aria-busy');
@@ -890,7 +907,7 @@ page = r"""
     event.preventDefault();
     const data = new FormData(form);
     data.set('action', action);
-    if (downloading) startDownload(data, event.submitter);
+    if (downloading) addDownload(data, event.submitter);
     else checkSize(data);
   });
 </script>
@@ -1779,7 +1796,7 @@ def download_events(command, url, download_id, cancel_url, *, job=None):
         downloads.mkdir(exist_ok=True)
         with subprocess.Popen(
             [
-                *command, "--progress", "--newline", "--progress-delta", "0.5",
+                *command, "--continue", "--part", "--progress", "--newline", "--progress-delta", "0.5",
                 "--progress-template",
                 f"download:{download_prefix}%(info.vcodec)j\t"
                 "%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,eta,speed})j",
