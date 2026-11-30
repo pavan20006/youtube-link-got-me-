@@ -75,15 +75,47 @@ app.jinja_loader = DictLoader({
   --wash: #f2f6ef;
   --line: #dbe4da;
   --green: #174b36;
+  --action: var(--green);
+  --action-ink: #fff;
   --green-hover: #103b2a;
   --focus: #38795b;
+  --page: #f6f7f2;
+  --glow: #e8f1e6;
+  --control-border: #c6d4c8;
+  --hover-border: #b9cbbb;
+  --placeholder: #65776d;
+  --brand-bg: #cae7ca;
+  --media-bg: #e4ece4;
+  --selected-bg: #e3efe1;
+  --shadow: rgb(25 63 38 / 6%);
   font-family: "Segoe UI", system-ui, sans-serif;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #e7f2e9;
+  --muted: #b2c5b8;
+  --surface: #1b2821;
+  --wash: #22332a;
+  --line: #394b40;
+  --green: #a3e0b3;
+  --action-ink: #13291b;
+  --green-hover: #c3efd0;
+  --focus: #91d5a6;
+  --page: #111913;
+  --glow: #1b3226;
+  --control-border: #627467;
+  --hover-border: #74897b;
+  --placeholder: #a1b5a7;
+  --brand-bg: #274333;
+  --media-bg: #15221a;
+  --selected-bg: #304c3b;
+  --shadow: rgb(0 0 0 / 22%);
 }
 *, *::before, *::after { box-sizing: border-box; }
 body {
   min-height: 100vh;
   margin: 0;
-  background: radial-gradient(ellipse at 50% 0, #e8f1e6, transparent 40rem), #f6f7f2;
+  background: radial-gradient(ellipse at 50% 0, var(--glow), transparent 40rem), var(--page);
   color: var(--ink);
   line-height: 1.5;
 }
@@ -104,12 +136,12 @@ button, .nav-link {
   cursor: pointer;
 }
 button[hidden] { display: none; }
-button:hover, .nav-link:hover { background: var(--wash); border-color: #b9cbbb; }
+button:hover, .nav-link:hover { background: var(--wash); border-color: var(--hover-border); }
 button:disabled { opacity: 0.55; cursor: default; }
 .primary {
-  color: #fff;
-  background: var(--green);
-  border-color: var(--green);
+  color: var(--action-ink);
+  background: var(--action);
+  border-color: var(--action);
 }
 .primary:hover { background: var(--green-hover); border-color: var(--green-hover); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
@@ -117,12 +149,12 @@ button:disabled { opacity: 0.55; cursor: default; }
   width: 100%;
   min-height: 3rem;
   padding: 0.625rem 0.75rem;
-  border: 1px solid #c6d4c8;
+  border: 1px solid var(--control-border);
   border-radius: 0.625rem;
   color: var(--ink);
   background: var(--surface);
 }
-input::placeholder { color: #65776d; }
+input::placeholder { color: var(--placeholder); }
 input[type="checkbox"], input[type="radio"], progress { accent-color: var(--green); }
 select:disabled { background: var(--wash); color: var(--muted); }
 .site-header {
@@ -148,11 +180,14 @@ select:disabled { background: var(--wash); color: var(--muted); }
   flex: 0 0 2.25rem;
   aspect-ratio: 1;
   border-radius: 0.625rem;
-  background: #cae7ca;
+  background: var(--brand-bg);
   color: var(--green);
   font-size: 1.4rem;
 }
 .nav-link { text-decoration: none; font-size: 0.9rem; }
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.5rem; }
+.theme-control:not([hidden]) { display: inline-flex; align-items: center; gap: 0.375rem; font-size: 0.875rem; font-weight: 650; }
+.theme-control select { width: auto; min-height: 2.625rem; padding: 0.4rem 0.5rem; }
 .page-shell { width: min(51rem, 100% - 2rem); margin: clamp(2.25rem, 8vw, 5rem) auto 4rem; }
 .page-heading {
   margin: 0 0 1.5rem;
@@ -165,7 +200,7 @@ select:disabled { background: var(--wash); color: var(--muted); }
   border: 1px solid var(--line);
   border-radius: 1rem;
   background: var(--surface);
-  box-shadow: 0 12px 36px rgb(25 63 38 / 6%);
+  box-shadow: 0 12px 36px var(--shadow);
 }
 .field { min-width: 0; }
 .field > label {
@@ -185,6 +220,60 @@ select:disabled { background: var(--wash); color: var(--muted); }
 """,
     "wordmark.html": """
 <span class="wordmark"><span class="brand-icon" aria-hidden="true">↓</span>My Video Downloader</span>
+""",
+    "theme-control.html": """
+<label class="theme-control" hidden>
+  Theme
+  <select id="site-theme">
+    <option value="system">System</option>
+    <option value="light">Light</option>
+    <option value="dark">Dark</option>
+  </select>
+</label>
+""",
+    "theme-script.html": """
+<script>
+  (() => {
+    const storageKey = 'downloader-theme';
+    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+    let preference = 'system';
+    const apply = () => {
+      document.documentElement.dataset.theme = preference === 'system'
+        ? (systemTheme.matches ? 'dark' : 'light') : preference;
+    };
+    const readPreference = () => {
+      try {
+        const saved = localStorage.getItem(storageKey);
+        preference = saved === 'light' || saved === 'dark' ? saved : 'system';
+      } catch {
+        // The theme menu still applies to this page if browser storage is unavailable.
+      }
+      apply();
+    };
+    readPreference();
+    systemTheme.addEventListener('change', apply);
+    document.addEventListener('DOMContentLoaded', () => {
+      const menu = document.querySelector('#site-theme');
+      menu.value = preference;
+      menu.closest('label').hidden = false;
+      menu.addEventListener('change', () => {
+        preference = menu.value;
+        try {
+          localStorage.setItem(storageKey, preference);
+        } catch {
+          // Apply the choice for this page.
+        }
+        apply();
+      });
+      window.addEventListener('storage', event => {
+        if (event.key === storageKey || event.key === null) {
+          readPreference();
+          menu.value = preference;
+        }
+      });
+    });
+  })();
+</script>
 """,
     "history-entries.html": """
 {% if history %}
@@ -229,6 +318,7 @@ async function openSavedDownload(event, feedback) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download history</title>
+{% include 'theme-script.html' %}
 <style>
   {% include 'app-style.css' %}
   .history-filters { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(10.5rem, 1.2fr) auto; align-items: end; gap: 0.75rem; }
@@ -246,7 +336,10 @@ async function openSavedDownload(event, feedback) {
 </style>
 <header class="site-header">
   {% include 'wordmark.html' %}
-  <nav><a class="nav-link" href="{{ url_for('index') }}">Back to downloader</a></nav>
+  <nav class="header-actions">
+    <a class="nav-link" href="{{ url_for('index') }}">Back to downloader</a>
+    {% include 'theme-control.html' %}
+  </nav>
 </header>
 <main class="page-shell">
   <h1 class="page-heading">Download history</h1>
@@ -318,6 +411,7 @@ page = r"""
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>My Video Downloader</title>
+{% include 'theme-script.html' %}
 <style>
   {% include 'app-style.css' %}
   .form-options {
@@ -353,10 +447,10 @@ page = r"""
   .video-preview h2 { font-size: 1.125rem; margin: 0; }
   .video-preview p { margin: 0.375rem 0 0; }
   .photo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: 0.75rem; padding: 0; list-style: none; }
-  .photo-grid img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; background: #e4ece4; }
+  .photo-grid img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--media-bg); }
   .photo-grid span { display: block; margin-top: 0.25rem; }
   .photo-grid label { display: block; padding: 0.25rem; border-radius: 0.25rem; cursor: pointer; }
-  .photo-grid label:has(:checked) { outline: 2px solid var(--focus); background: #e3efe1; }
+  .photo-grid label:has(:checked) { outline: 2px solid var(--focus); background: var(--selected-bg); }
   .photo-grid button { margin: 0.375rem 0.25rem 0; }
   .photo-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
   #photo-preview-dialog {
@@ -367,14 +461,15 @@ page = r"""
     border: 1px solid var(--line);
     border-radius: 1rem;
     color: var(--ink);
+    background: var(--surface);
   }
   #photo-preview-dialog::backdrop { background: rgb(0 0 0 / 65%); }
   .photo-dialog-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .photo-dialog-header h2 { margin: 0; }
-  #enlarged-photo { display: block; width: 100%; height: 68vh; object-fit: contain; margin: 0.75rem 0; background: #edf0f4; }
+  #enlarged-photo { display: block; width: 100%; height: 68vh; object-fit: contain; margin: 0.75rem 0; background: var(--media-bg); }
   #post-video-player { display: block; width: 100%; max-height: 68vh; margin: 0.75rem 0; background: #182a22; }
   #enlarged-photo[hidden], #post-video-player[hidden] { display: none; }
-  .photo-grid .media-placeholder { display: grid; place-items: center; aspect-ratio: 1; background: #e4ece4; border-radius: 0.5rem; }
+  .photo-grid .media-placeholder { display: grid; place-items: center; aspect-ratio: 1; background: var(--media-bg); border-radius: 0.5rem; }
   .quality-comparison { margin: 0 0 1rem; min-width: 0; border: 1px solid var(--line); border-radius: 0.75rem; padding: 0.5rem; }
   .quality-comparison legend { font-weight: 650; }
   .quality-comparison table { width: 100%; border-collapse: collapse; }
@@ -398,8 +493,11 @@ page = r"""
 </style>
 <header class="site-header">
   {% include 'wordmark.html' %}
-  <nav><a class="nav-link" href="{{ url_for('download_history') }}" target="_blank" rel="noopener"
-          aria-label="Download history (opens in a new tab)">Download history</a></nav>
+  <nav class="header-actions">
+    <a class="nav-link" href="{{ url_for('download_history') }}" target="_blank" rel="noopener"
+       aria-label="Download history (opens in a new tab)">Download history</a>
+    {% include 'theme-control.html' %}
+  </nav>
 </header>
 <main class="page-shell">
 <h1 class="page-heading">Download media</h1>
