@@ -481,6 +481,13 @@ page = r"""
   .quality-comparison tbody tr:last-child td { border-bottom: 0; }
   .quality-comparison label { cursor: pointer; }
   #download-jobs { margin-top: 2rem; }
+  #download-queue { margin-top: 1rem; }
+  #download-queue summary { cursor: pointer; font-weight: 700; }
+  #queue-form { display: grid; gap: 0.75rem; margin-top: 1rem; }
+  #queue-form p { margin: 0; color: var(--muted); font-size: 0.875rem; }
+  #queue-form button { justify-self: start; }
+  #queue-links { width: 100%; padding: 0.625rem 0.75rem; border: 1px solid var(--control-border); border-radius: 0.625rem; color: var(--ink); background: var(--surface); font: inherit; resize: vertical; }
+  #queue-status:empty { position: absolute; }
   #jobs-title { margin-bottom: 0.75rem; }
   .download-job { margin: 0.75rem 0; }
   .download-job h3 { margin: 0 0 0.5rem; font-size: 1.125rem; overflow-wrap: anywhere; }
@@ -655,6 +662,18 @@ page = r"""
 </div>
 <p id="download-status" role="status">{{ message }}</p>
 </div>
+<details id="download-queue" class="panel" hidden>
+  <summary>Download queue</summary>
+  <form id="queue-form">
+    <div class="field">
+      <label for="queue-links">Links, one per line</label>
+      <textarea id="queue-links" rows="4" required aria-describedby="queue-note"></textarea>
+    </div>
+    <p id="queue-note">Uses the quality and format selected above. For photos or mixed posts, the queue saves all items. Keep this tab open while the queue runs.</p>
+    <button class="primary" type="submit">Add to queue</button>
+    <p id="queue-status" role="status"></p>
+  </form>
+</details>
 <section id="download-jobs" aria-labelledby="jobs-title" hidden>
   <h2 id="jobs-title">Downloads</h2>
   <div id="download-job-list"></div>
@@ -692,6 +711,12 @@ page = r"""
   const jobs = document.querySelector('#download-jobs');
   const jobList = document.querySelector('#download-job-list');
   const jobTemplate = document.querySelector('#download-job-template');
+  const queuePanel = document.querySelector('#download-queue');
+  const queueForm = document.querySelector('#queue-form');
+  const queueLinks = document.querySelector('#queue-links');
+  const queueStatus = document.querySelector('#queue-status');
+  const waiting = [];
+  let queueRunning = false;
   const historyUpdates = typeof BroadcastChannel === 'function' ? new BroadcastChannel('download-history') : null;
   const size = bytes => `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
   let youtubeQuality = form.elements.quality.disabled ? '720' : form.elements.quality.value;
@@ -818,6 +843,11 @@ page = r"""
     }
   });
 
+  async function fetchPreview(data, signal) {
+    const response = await fetch(form.getAttribute('action'), {method: 'POST', body: data, signal});
+    return new DOMParser().parseFromString(await response.text(), 'text/html');
+  }
+
   async function checkSize(data) {
     previewRequest?.abort();
     const controller = new AbortController();
@@ -826,10 +856,7 @@ page = r"""
     const mixed = data.get('format') === 'mixed';
     checkStatus.textContent = mixed ? 'Loading post…' : 'Checking size…';
     try {
-      const response = await fetch(form.getAttribute('action'), {
-        method: 'POST', body: data, signal: controller.signal,
-      });
-      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const page = await fetchPreview(data, controller.signal);
       if (controller.signal.aborted) return;
       const quality = page.querySelector('#quality');
       form.elements.quality.value = quality.value;
@@ -894,10 +921,15 @@ page = r"""
     details.textContent = parts.join(' · ');
   }
 
-  function addDownload(data, submitter) {
+  function makeDownloadCard(title) {
     const card = jobTemplate.content.firstElementChild.cloneNode(true);
-    const title = document.querySelector('#video-title')?.textContent || data.get('url');
     card.querySelector('h3').textContent = title;
+    return card;
+  }
+
+  function addDownload(data, submitter) {
+    const title = document.querySelector('#video-title')?.textContent || data.get('url');
+    const card = makeDownloadCard(title);
     card.querySelector('.retry-download').addEventListener('click', () => startDownload(data, card));
     jobList.prepend(card);
     jobs.hidden = false;
@@ -1000,6 +1032,103 @@ page = r"""
         updatePhotoSelection();
       }
     }
+  }
+
+  async function runQueue() {
+    if (queueRunning || !waiting.length) return;
+    queueRunning = true;
+    try {
+      while (waiting.length) {
+        const run = waiting.shift();
+        queueStatus.textContent = waiting.length ? `${waiting.length} waiting.` : 'Last link in progress.';
+        await run();
+      }
+    } finally {
+      queueRunning = false;
+      queueStatus.textContent = 'Queue finished. See the results under Downloads.';
+    }
+  }
+
+  function queueCard(link, quality, format) {
+    const card = makeDownloadCard(link);
+    const status = card.querySelector('.job-status');
+    const progress = card.querySelector('.job-progress');
+    const retry = card.querySelector('.retry-download');
+    let downloadData;
+
+    function enqueue() {
+      status.textContent = 'Waiting in queue…';
+      progress.hidden = true;
+      retry.hidden = true;
+      waiting.push(run);
+      queueStatus.textContent = `${waiting.length} waiting.`;
+    }
+
+    async function run() {
+      if (!downloadData) {
+        status.textContent = 'Checking link…';
+        try {
+          const check = new FormData();
+          check.set('url', link);
+          check.set('quality', quality);
+          check.set('format', format);
+          check.set('action', 'check');
+          const page = await fetchPreview(check);
+          const selections = page.querySelectorAll('#checked-result input[name="checked"]');
+          if (!selections.length) {
+            const existing = page.querySelector('#existing-video');
+            if (existing) {
+              status.textContent = 'Already downloaded. See Download history.';
+              return;
+            }
+            throw new Error(page.querySelector('#download-status')?.textContent.trim() || 'Could not check this link.');
+          }
+          const selectedQuality = page.querySelector('#quality');
+          if (!selectedQuality.disabled && selectedQuality.value !== quality) {
+            status.textContent = 'This quality is unavailable. Add the link again with a different quality.';
+            return;
+          }
+          const title = page.querySelector('#video-title');
+          if (title) card.querySelector('h3').textContent = title.textContent;
+          check.set('quality', selectedQuality.value);
+          check.set('action', 'download');
+          selections.forEach(selection => check.append('checked', selection.value));
+          downloadData = check;
+        } catch (error) {
+          status.textContent = error.message || 'Could not check this link.';
+          retry.hidden = false;
+          return;
+        }
+      }
+      await startDownload(downloadData, card);
+    }
+
+    retry.addEventListener('click', () => {
+      enqueue();
+      runQueue();
+    });
+    enqueue();
+    return card;
+  }
+
+  if (window.ReadableStream && window.TextDecoder) {
+    queuePanel.hidden = false;
+    queueForm.addEventListener('submit', event => {
+      event.preventDefault();
+      const links = new Set(queueLinks.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+      if (!links.size) {
+        queueStatus.textContent = 'Paste at least one link.';
+        return;
+      }
+      const quality = form.elements.quality.disabled ? youtubeQuality : form.elements.quality.value;
+      const format = form.elements.format.value;
+      const cards = document.createDocumentFragment();
+      links.forEach(link => cards.append(queueCard(link, quality, format)));
+      jobList.prepend(cards);
+      jobs.hidden = false;
+      queueLinks.value = '';
+      runQueue();
+    });
   }
 
   form.addEventListener('submit', event => {
