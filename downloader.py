@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -7,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from getpass import getpass
 from http.client import HTTPException
+from ipaddress import ip_address
 from math import ceil, pi
 from pathlib import Path
 from threading import Lock
@@ -20,12 +23,13 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from flask import Flask, Response, render_template, render_template_string, request, url_for
+from flask import Flask, Response, abort, render_template, render_template_string, request, url_for
 from jinja2 import DictLoader
 
 app = Flask(__name__)
 downloads = Path.home() / "Downloads"
 history_database = Path.home() / ".video-downloader" / "history.sqlite3"
+telegram_settings = Path(os.environ.get("LOCALAPPDATA") or history_database.parent) / "SaveDrop" / "telegram-session.json"
 qualities = {
     "best": "Best available", "1080": "Up to 1080p", "720": "Up to 720p",
     "480": "Up to 480p", "360": "Up to 360p",
@@ -504,7 +508,7 @@ page = r"""
 <div class="panel">
 <form id="download-form" method="post" action="{{ url_for('index') }}">
   <div class="field">
-    <label for="url">YouTube, Instagram, or Twitter/X link</label>
+    <label for="url">YouTube, Instagram, Twitter/X, or Telegram link</label>
     <div class="url-controls">
       <input id="url" name="url" type="url" value="{{ link }}" placeholder="https://…" required>
       <button id="paste-link" type="button" hidden>Paste link</button>
@@ -1037,6 +1041,53 @@ class VideoSource:
     video_position: str = ""
 
 
+@dataclass(frozen=True)
+class TelegramPost:
+    peer: str | int
+    message_id: int
+
+    @property
+    def key(self):
+        peer = f"c-{self.peer}" if isinstance(self.peer, int) else self.peer
+        return f"{peer}-{self.message_id}"
+
+
+def telegram_post_from(parts):
+    if parts.scheme != "https" or parts.netloc.lower() not in {"t.me", "t.me:443"}:
+        return None
+    if "comment" in parse_qs(parts.query, keep_blank_values=True):
+        return None
+    private = re.fullmatch(r"/c/([1-9][0-9]{0,17})/(?:[1-9][0-9]{0,9}/)?([1-9][0-9]{0,9})/?", parts.path)
+    if private and int(private[2]) < 2**31:
+        return TelegramPost(int(private[1]), int(private[2]))
+    public = re.fullmatch(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{2,31})/(?:[1-9][0-9]{0,9}/)?([1-9][0-9]{0,9})/?", parts.path)
+    if public and int(public[2]) < 2**31:
+        return TelegramPost(public[1].lower(), int(public[2]))
+    return None
+
+
+def telegram_request_allowed():
+    try:
+        local = ip_address(request.remote_addr).is_loopback
+        host = urlsplit(f"//{request.host}").hostname
+    except ValueError:
+        return False
+    if not local or host not in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    if request.method == "POST":
+        origin = request.headers.get("Origin")
+        return request.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"} and (
+            origin is None or origin == request.host_url.rstrip("/")
+        )
+    return True
+
+
+@app.before_request
+def protect_connected_telegram_account():
+    if telegram_settings.is_file() and not telegram_request_allowed():
+        abort(403)
+
+
 def video_source_from(link):
     try:
         parts = urlsplit(link)
@@ -1044,6 +1095,12 @@ def video_source_from(link):
         return None
     if parts.scheme != "https" or parts.username is not None:
         return None
+    if parts.hostname == "t.me":
+        post = telegram_post_from(parts)
+        if not post:
+            return None
+        peer = f"c/{post.peer}" if isinstance(post.peer, int) else post.peer
+        return VideoSource("Telegram", post.key, f"https://t.me/{peer}/{post.message_id}")
     if parts.hostname in {"instagram.com", "www.instagram.com"}:
         post = re.fullmatch(
             r"/(?:(?!share/)[A-Za-z0-9_.]{1,30}/)?(p|reels?|tv)/([A-Za-z0-9_-]{5,28})/?",
@@ -1483,6 +1540,121 @@ class PreviewRequestError(Exception):
         self.http_status = http_status
 
 
+def telegram_library():
+    try:
+        from telethon import TelegramClient, errors, types
+        from telethon.sessions import StringSession
+    except ImportError as error:
+        raise PreviewRequestError("Install Telegram support in PowerShell with py -m pip install Telethon.") from error
+    return TelegramClient, StringSession, errors, types
+
+
+def read_telegram_settings():
+    try:
+        data = json.loads(telegram_settings.read_text(encoding="utf-8"))
+        api_id, api_hash, session = data["api_id"], data["api_hash"], data["session"]
+        if not isinstance(api_id, int) or not isinstance(api_hash, str) or not isinstance(session, str) or not session:
+            raise ValueError("Invalid Telegram session")
+        return api_id, api_hash, session
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        raise PreviewRequestError(
+            r'Connect Telegram first. In PowerShell run py "$env:USERPROFILE\downloader.py" --telegram-login.'
+        ) from error
+
+
+@asynccontextmanager
+async def telegram_client():
+    TelegramClient, StringSession, errors, _ = telegram_library()
+    api_id, api_hash, session = read_telegram_settings()
+    try:
+        client = TelegramClient(StringSession(session), api_id, api_hash, flood_sleep_threshold=0, request_retries=1)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                raise PreviewRequestError("Your Telegram connection has expired. Run --telegram-login again.")
+            yield client
+        finally:
+            await client.disconnect()
+    except errors.FloodWaitError as error:
+        raise PreviewRequestError(f"Telegram is asking you to wait {error.seconds} seconds before trying again.", 429) from error
+    except (errors.AuthKeyUnregisteredError, errors.SessionRevokedError) as error:
+        raise PreviewRequestError("Your Telegram connection has expired. Run --telegram-login again.") from error
+    except errors.RPCError as error:
+        raise PreviewRequestError("Telegram could not open this post. Check that your connected account can view it in Telegram Desktop.") from error
+    except (OSError, ValueError) as error:
+        raise PreviewRequestError("Could not complete the Telegram request. Try again or reconnect Telegram.") from error
+
+
+async def telegram_video(client, source):
+    _, _, _, types = telegram_library()
+    post = telegram_post_from(urlsplit(source.url))
+    if isinstance(post.peer, int):
+        channel = None
+        async for dialog in client.iter_dialogs():
+            if isinstance(dialog.entity, types.Channel) and dialog.entity.id == post.peer:
+                channel = dialog.entity
+                break
+    else:
+        channel = await client.get_entity(post.peer)
+    if not isinstance(channel, types.Channel) or (isinstance(post.peer, int) and channel.left):
+        raise PreviewRequestError("This post isn’t available to your connected Telegram account.")
+    if getattr(channel, "noforwards", False):
+        raise PreviewRequestError("The Telegram channel or group restricts saving this video.", 403)
+    message = await client.get_messages(channel, ids=post.message_id)
+    if not message:
+        raise PreviewRequestError("This Telegram post is missing or your account cannot access it.")
+    if getattr(message, "noforwards", False) or getattr(message.media, "ttl_seconds", None):
+        raise PreviewRequestError("Telegram restricts saving the media in this post.", 403)
+    if not isinstance(message.media, types.MessageMediaDocument) or not message.video or message.video.mime_type != "video/mp4":
+        raise PreviewRequestError("This Telegram post does not contain a supported MP4 video.")
+    attributes = next((item for item in message.video.attributes if isinstance(item, types.DocumentAttributeVideo)), None)
+    title = (message.message or "").strip().split("\n", 1)[0][:120] or f"Telegram video · {post.message_id}"
+    return message.video, {
+        "title": title, "duration": getattr(attributes, "duration", None), "height": getattr(attributes, "h", None),
+    }
+
+
+async def telegram_preview(source):
+    try:
+        async with asyncio.timeout(25), telegram_client() as client:
+            document, details = await telegram_video(client, source)
+    except TimeoutError as error:
+        raise PreviewRequestError("The Telegram size check timed out. Try again.") from error
+    preview = {"title": details["title"], "duration": video_duration(details)}
+    return preview, {"best": size_message(format_mib(document.size), False, "mp4")}, [], ""
+
+
+async def connect_telegram_account():
+    TelegramClient, StringSession, _, _ = telegram_library()
+    api_id = int(input("Telegram API ID: ").strip())
+    api_hash = getpass("Telegram API hash: ").strip()
+    if not 0 < api_id < 2**31 or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+        raise PreviewRequestError("Enter the API ID and API hash from my.telegram.org.")
+    client = TelegramClient(StringSession(), api_id, api_hash)
+    try:
+        await client.start(
+            phone=lambda: input("Your Telegram phone number (including country code): ").strip(),
+            code_callback=lambda: getpass("Code from Telegram: ").strip(),
+            password=lambda: getpass("Telegram two-step verification password: "),
+        )
+        data = {"api_id": api_id, "api_hash": api_hash, "session": client.session.save()}
+        telegram_settings.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=telegram_settings.parent, prefix="telegram-", delete=False,
+        ) as temporary:
+            path = Path(temporary.name)
+            try:
+                json.dump(data, temporary)
+                temporary.close()
+                path.replace(telegram_settings)
+            finally:
+                temporary.close()
+                path.unlink(missing_ok=True)
+    finally:
+        await client.disconnect()
+    print("Telegram is connected to your local downloader.")
+
+
 def instagram_entries(video):
     entries = (video.get("entries") or []) if video.get("_type") == "playlist" else [video]
     for index, entry in enumerate(entries, 1):
@@ -1602,6 +1774,8 @@ def twitter_post_preview(key, *, mixed=False):
 def lookup_preview(key, media_type, url):
     source = video_source_from(url)
     platform = source.platform if source else "YouTube"
+    if platform == "Telegram":
+        return asyncio.run(telegram_preview(source))
     cache_key = (platform, key, media_type, source.video_position if source and media_type in {"mp4", "mp3"} else "")
     with preview_cache_lock:
         # Serialize metadata lookups so simultaneous checks can share the same result.
@@ -1861,6 +2035,67 @@ def photo_download_events(source, download_id, cancel_url, selected_positions=No
             yield download_event("cancelled", "Download cancelled.")
         else:
             yield download_event("error", f"Could not save the {source.platform} photo.")
+    finally:
+        with active_downloads_lock:
+            active_downloads.pop(download_id, None)
+            active_video_ids.remove(key)
+
+
+async def telegram_transfer(source, history_key, job):
+    async with telegram_client() as client:
+        document, details = await telegram_video(client, source)
+        downloads.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=downloads) as directory:
+            partial = Path(directory) / "telegram.part"
+            downloaded = 0
+            with partial.open("wb") as output:
+                async for chunk in client.iter_download(document, request_size=512 * 1024):
+                    if job.cancelled:
+                        return
+                    output.write(chunk)
+                    downloaded += len(chunk)
+                    yield download_event("downloading", "Downloading Telegram video…", downloaded=downloaded, total=document.size)
+            with active_downloads_lock:
+                if job.cancelled:
+                    return
+                if not downloaded or downloaded != document.size:
+                    raise PreviewRequestError("The Telegram download ended early. Click Retry to try again.")
+                path = downloads / f"Telegram video [{history_key}].mp4"
+                partial.replace(path)
+    try:
+        record_download({**details, "filepath": str(path)})
+    except (OSError, sqlite3.Error, ValueError):
+        yield download_event("complete", f"{download_complete} History could not be saved.")
+    else:
+        yield download_event("complete", download_complete, history_saved=True)
+
+
+def telegram_download_events(source, history_key, download_id, cancel_url):
+    key = (source.platform, source.key)
+    if not reserve_download(key):
+        yield download_event("error", "This Telegram video is already downloading.", http_status=409)
+        return
+    job = ActiveDownload()
+    try:
+        with active_downloads_lock:
+            active_downloads[download_id] = job
+        yield download_event("starting", "Opening Telegram video…", cancel_url=cancel_url)
+        with asyncio.Runner() as runner:
+            transfer = telegram_transfer(source, history_key, job)
+            try:
+                while not job.cancelled:
+                    update = runner.run(anext(transfer, None))
+                    if update is None:
+                        break
+                    yield update
+            finally:
+                runner.run(transfer.aclose())
+        if job.cancelled:
+            yield download_event("cancelled", "Download cancelled.")
+    except PreviewRequestError as error:
+        yield download_event("error", str(error), http_status=error.http_status)
+    except OSError:
+        yield download_event("error", "Could not save the Telegram video. Check your Downloads folder and try again.")
     finally:
         with active_downloads_lock:
             active_downloads.pop(download_id, None)
@@ -2140,7 +2375,11 @@ def index():
     if request.method == "POST":
         source = video_source_from(link)
         if not source:
-            message = "Paste a YouTube video, Instagram post or Reel, or Twitter/X post link."
+            message = "Paste a YouTube, Instagram, Twitter/X, or Telegram post link."
+        elif source.platform == "Telegram" and not telegram_request_allowed():
+            message, http_status = "Open the downloader on this computer to use Telegram links.", 403
+        elif source.platform == "Telegram" and media_type != "mp4":
+            message, http_status = "Choose MP4 video with sound for Telegram video posts.", 400
         elif media_type in {"image", "mixed"} and source.platform == "YouTube":
             message = "Choose a video or audio format for YouTube links."
         elif media_type == "image" and source.platform == "Instagram" and not source.url.startswith("https://www.instagram.com/p/"):
@@ -2154,7 +2393,7 @@ def index():
             options = download_options(source.platform, media_type, quality)
             history_key = source.key
             if best_only:
-                prefix = "instagram" if source.platform == "Instagram" else "twitter"
+                prefix = {"Instagram": "instagram", "Twitter/X": "twitter", "Telegram": "telegram"}[source.platform]
                 history_key = f"{prefix}-{source.key}"
                 if source.video_position and media_type in {"mp4", "mp3"}:
                     history_key += f"-video-{source.video_position}"
@@ -2170,6 +2409,8 @@ def index():
                 elif media_type == "mixed":
                     positions = request.form.getlist("media_position") if action == "download-selected" else None
                     events = mixed_download_events(source, download_id, cancel_url, positions)
+                elif source.platform == "Telegram":
+                    events = telegram_download_events(source, history_key, download_id, cancel_url)
                 else:
                     events = download_events(command, source.url, download_id, cancel_url)
                 if streaming:
@@ -2208,9 +2449,22 @@ def index():
                                 if existing and action != "check-online":
                                     checked = []
     if streaming:
-        return {"message": message or "Check the size for these settings before downloading."}, 400
+        return {"message": message or "Check the size for these settings before downloading."}, http_status if http_status >= 400 else 400
     return render_template_string(
         page, link=link, quality=quality, qualities=qualities, media_type=media_type,
         message=message, checked=checked, size=size, preview=preview, existing=existing,
         comparisons=comparisons, best_only=best_only,
     ), http_status
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--telegram-login"]:
+    if not sys.stdin.isatty():
+        sys.exit("Open PowerShell directly to connect your Telegram account.")
+    try:
+        asyncio.run(connect_telegram_account())
+    except PreviewRequestError as error:
+        sys.exit(str(error))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Telegram setup cancelled.")
+    except Exception as error:
+        sys.exit(f"Telegram setup failed ({type(error).__name__}). Check your details and try again.")
