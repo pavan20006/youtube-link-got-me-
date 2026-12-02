@@ -61,6 +61,7 @@ class ActiveDownload:
 active_downloads = {}
 active_video_ids = set()
 active_downloads_lock = Lock()
+video_verification_lock = Lock()
 preview_cache = OrderedDict()
 preview_cache_lock = Lock()
 preview_cache_seconds = 600
@@ -283,14 +284,20 @@ select:disabled { background: var(--wash); color: var(--muted); }
 {% if history %}
   <ul class="history-list">
     {% for item in history %}
-      <li>
+      <li data-history-id="{{ item.id }}">
         <div>
           <strong>{{ item.title }}</strong>
           <p>{{ item.format }}{% if item.height %} · {{ item.height }}p{% endif %} · {{ item.size }} · {{ item.date }}</p>
+          {% if item.format == 'MP4' %}
+            <p class="video-check-status" role="status"></p>
+          {% endif %}
         </div>
         <form action="{{ url_for('open_history_item', item_id=item.id) }}" method="post">
           <button type="submit" name="target" value="file">Open file</button>
           <button type="submit" name="target" value="folder">Open folder</button>
+          {% if item.format == 'MP4' %}
+            <button type="submit" class="verify-video" formaction="{{ url_for('verify_video', item_id=item.id) }}">Verify video</button>
+          {% endif %}
         </form>
       </li>
     {% endfor %}
@@ -332,6 +339,7 @@ async function openSavedDownload(event, feedback) {
   .history-list li + li { border-top: 1px solid var(--line); }
   .history-list li > div { flex: 1 1 16rem; min-width: 0; }
   .history-list p { margin: 0.25rem 0 0; font-size: 0.875rem; }
+  .history-list .video-check-status:empty { margin: 0; }
   .history-list form { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .empty-state { padding: 1.75rem 1rem; margin: 1.5rem 0 0; text-align: center; background: var(--wash); border-radius: 0.625rem; }
   #history-status:empty { margin: 0; }
@@ -382,7 +390,39 @@ async function openSavedDownload(event, feedback) {
   {% include 'open-saved-download.js' %}
   const entries = document.querySelector('#history-entries');
   const historyStatus = document.querySelector('#history-status');
-  entries.addEventListener('submit', event => openSavedDownload(event, historyStatus));
+  const videoChecks = new Map();
+  function renderVideoCheck(result, id) {
+    const row = entries.querySelector(`[data-history-id="${id}"]`);
+    const status = row?.querySelector('.video-check-status');
+    const button = row?.querySelector('.verify-video');
+    if (status && button) {
+      status.textContent = result.message;
+      button.disabled = result.pending;
+    }
+  }
+
+  entries.addEventListener('submit', async event => {
+    const button = event.submitter;
+    if (!button?.matches('.verify-video')) {
+      return openSavedDownload(event, historyStatus);
+    }
+    event.preventDefault();
+    const id = button.closest('[data-history-id]').dataset.historyId;
+    if (videoChecks.get(id)?.pending) return;
+    const result = {message: 'Checking video and audio…', pending: true};
+    videoChecks.set(id, result);
+    renderVideoCheck(result, id);
+    try {
+      const response = await fetch(button.formAction, {method: 'POST'});
+      const {message} = await response.json();
+      result.message = message;
+    } catch {
+      result.message = 'Could not verify this video. Try again.';
+    } finally {
+      result.pending = false;
+      renderVideoCheck(result, id);
+    }
+  });
 
   if (typeof BroadcastChannel === 'function') {
     const updates = new BroadcastChannel('download-history');
@@ -398,7 +438,10 @@ async function openSavedDownload(event, feedback) {
         const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
         if (!response.ok) throw new Error('History refresh failed');
         const html = await response.text();
-        if (!controller.signal.aborted) entries.innerHTML = html;
+        if (!controller.signal.aborted) {
+          entries.innerHTML = html;
+          videoChecks.forEach(renderVideoCheck);
+        }
       } catch {
         if (!controller.signal.aborted) historyStatus.textContent = 'Could not refresh download history. Reload to try again.';
       }
@@ -1195,7 +1238,7 @@ def telegram_post_from(parts):
     return None
 
 
-def telegram_request_allowed():
+def local_request_allowed():
     try:
         local = ip_address(request.remote_addr).is_loopback
         host = urlsplit(f"//{request.host}").hostname
@@ -1213,7 +1256,7 @@ def telegram_request_allowed():
 
 @app.before_request
 def protect_connected_telegram_account():
-    if telegram_settings.is_file() and not telegram_request_allowed():
+    if telegram_settings.is_file() and not local_request_allowed():
         abort(403)
 
 
@@ -1393,7 +1436,7 @@ def history_rows(item_id=None, *, query="", media_format="", filename_suffix="",
     with closing(sqlite3.connect(history_database)) as connection:
         connection.row_factory = sqlite3.Row
         if item_id is not None:
-            return connection.execute("SELECT path FROM downloads WHERE id = ?", (item_id,)).fetchall()
+            return connection.execute("SELECT path, size FROM downloads WHERE id = ?", (item_id,)).fetchall()
         connection.create_function("casefold", 1, str.casefold)
         query = query.casefold()
         order_by = history_sorts.get(sort, history_sorts["newest"])[1]
@@ -1492,6 +1535,51 @@ def open_history_item(item_id):
         print(f"Could not open download history item: {error}", flush=True)
         return {"message": f"Could not open the {target}."}, 500
     return {"message": f"Opening the {target}."}
+
+
+@app.post("/history/<int:item_id>/verify")
+def verify_video(item_id):
+    if not local_request_allowed():
+        return {"message": "Video verification is available on this computer only."}, 403
+    try:
+        rows = history_rows(item_id)
+        if not rows:
+            return {"message": "This download could not be found in history."}, 404
+        path = local_download_path(rows[0]["path"])
+        if path.suffix.lower() != ".mp4":
+            return {"message": "Video verification is available for MP4 files."}, 400
+        if not path.is_file():
+            return {"message": "The video is no longer in Downloads."}, 404
+        before = path.stat()
+        if before.st_size < rows[0]["size"]:
+            return {"message": "This file is smaller than the original download and may be incomplete."}, 422
+
+        if not video_verification_lock.acquire(blocking=False):
+            return {"message": "Another video is being checked. Try again when it finishes."}, 409
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror",
+                 "-abort_on", "empty_output", "-threads", "1", "-protocol_whitelist", "file,pipe",
+                 "-f", "mov", "-err_detect", "explode", "-i", str(path), "-map", "0:V", "-map", "0:a?",
+                 "-threads", "1", "-f", "null", "-"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+        except FileNotFoundError:
+            return {"message": "FFmpeg was not found. Install it or add it to PATH to verify videos."}, 503
+        finally:
+            video_verification_lock.release()
+
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+            return {"message": "The video changed during the check. Try again."}, 409
+        if result.returncode:
+            return {"message": "FFmpeg could not decode this video. The file may be damaged or use an unsupported codec."}, 422
+    except FileNotFoundError:
+        return {"message": "The video is no longer in Downloads."}, 404
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+        print(f"Could not verify download history item: {error}", flush=True)
+        return {"message": "Could not verify this video."}, 500
+    return {"message": "No video or audio decoding errors found."}
 
 
 def media_size(video, media_type):
@@ -2505,7 +2593,7 @@ def index():
         source = video_source_from(link)
         if not source:
             message = "Paste a YouTube, Instagram, Twitter/X, or Telegram post link."
-        elif source.platform == "Telegram" and not telegram_request_allowed():
+        elif source.platform == "Telegram" and not local_request_allowed():
             message, http_status = "Open the downloader on this computer to use Telegram links.", 403
         elif source.platform == "Telegram" and media_type != "mp4":
             message, http_status = "Choose MP4 video with sound for Telegram video posts.", 400
